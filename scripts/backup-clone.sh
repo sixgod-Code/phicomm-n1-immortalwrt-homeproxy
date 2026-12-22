@@ -31,8 +31,9 @@ case "$MODE" in
     tar xzf "$ARCHIVE" -C /
     if [ -n "$NEW_IP" ]; then
       uci set network.lan.ipaddr="$NEW_IP"
+      uci set network.lan.netmask='255.255.255.0'
       uci commit network
-      echo "Updated LAN IP to $NEW_IP"
+      echo "Updated LAN IP to $NEW_IP/24"
     fi
     # Ensure OpenClash stays dormant if HomeProxy is primary
     if uci -q get openclash.config.enable >/dev/null 2>&1; then
