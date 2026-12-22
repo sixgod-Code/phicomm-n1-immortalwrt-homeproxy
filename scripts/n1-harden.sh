@@ -1,0 +1,83 @@
+#!/bin/sh
+# Phicomm N1 ImmortalWrt (k6.12 / apk) Single-Arm Side-Router Hardening Script
+# Usage: sh n1-harden.sh <STATIC_LAN_IP> <GATEWAY_IP>
+# Example: sh n1-harden.sh 192.168.1.3 192.168.1.1
+
+set -e
+
+LAN_IP="${1:-}"
+GW_IP="${2:-}"
+
+if [ -z "$LAN_IP" ] || [ -z "$GW_IP" ]; then
+  echo "Usage: $0 <STATIC_LAN_IP> <GATEWAY_IP>"
+  echo "Example: $0 192.168.1.3 192.168.1.1"
+  exit 1
+fi
+
+echo "[1/7] Switching apk repository to mirrors.pku.edu.cn (removing broken /video/ feed)..."
+if [ -f /etc/apk/repositories.d/distfeeds.list ]; then
+  cp -a /etc/apk/repositories.d/distfeeds.list /etc/apk/repositories.d/distfeeds.list.bak
+  sed -i 's|https\?://[^/]*immortalwrt[^/]*/|https://mirrors.pku.edu.cn/immortalwrt/|g' /etc/apk/repositories.d/distfeeds.list
+  sed -i 's|https\?://mirrors\.vsean\.net/openwrt|https://mirrors.pku.edu.cn/immortalwrt|g' /etc/apk/repositories.d/distfeeds.list
+  sed -i '/\/video\/packages\.adb/d' /etc/apk/repositories.d/distfeeds.list
+fi
+
+echo "[2/7] Setting timezone Asia/Shanghai and disabling daily coremark cron..."
+uci set system.@system[0].timezone='CST-8'
+uci set system.@system[0].zonename='Asia/Shanghai'
+uci commit system
+if [ -f /etc/crontabs/root ]; then
+  cp -a /etc/crontabs/root /etc/crontabs/root.bak
+  sed -i '/coremark/d' /etc/crontabs/root
+fi
+
+echo "[3/7] Disabling default open Wi-Fi AP & brcmfmac log spam..."
+if uci -q show wireless.radio0 >/dev/null 2>&1; then
+  uci set wireless.radio0.disabled='1'
+  uci -q set wireless.default_radio0.disabled='1' || true
+  uci commit wireless
+fi
+if [ -f /etc/modules.d/brcmfmac ]; then
+  mv /etc/modules.d/brcmfmac /root/brcmfmac.module.disabled
+fi
+
+echo "[4/7] Disabling IPv6 and unused services..."
+cat <<'EOF' > /etc/sysctl.d/99-disable-ipv6.conf
+net.ipv6.conf.all.disable_ipv6=1
+net.ipv6.conf.default.disable_ipv6=1
+net.ipv6.conf.lo.disable_ipv6=1
+EOF
+sysctl -p /etc/sysctl.d/99-disable-ipv6.conf || true
+
+for svc in ksmbd wsdd2 avahi-daemon nlbwmon ttyd odhcpd; do
+  if [ -x "/etc/init.d/$svc" ]; then
+    "/etc/init.d/$svc" stop 2>/dev/null || true
+    "/etc/init.d/$svc" disable 2>/dev/null || true
+  fi
+done
+
+echo "[5/7] Configuring single-arm LAN ($LAN_IP -> GW $GW_IP) and DHCP off..."
+uci set network.lan.proto='static'
+uci set network.lan.ipaddr="$LAN_IP"
+uci set network.lan.netmask='255.255.255.0'
+uci set network.lan.gateway="$GW_IP"
+uci -q delete network.lan.dns || true
+uci add_list network.lan.dns="$GW_IP"
+uci add_list network.lan.dns='223.5.5.5'
+uci set network.lan.delegate='0'
+uci commit network
+
+uci set dhcp.lan.ignore='1'
+uci set dhcp.lan.dhcpv6='disabled'
+uci set dhcp.lan.ra='disabled'
+uci set dhcp.@dnsmasq[0].confdir='/tmp/dnsmasq.d'
+uci commit dhcp
+
+echo "[6/7] Configuring fw4 (LAN masquerade ON, flow offloading OFF)..."
+uci set firewall.@defaults[0].flow_offloading='0'
+uci set firewall.@defaults[0].flow_offloading_hw='0'
+uci set firewall.@zone[0].masq='1'
+uci commit firewall
+
+echo "[7/7] Done! Please reboot cleanly to apply network changes safely on Amlogic eth0:"
+echo "      sync && (sleep 1; reboot) &"
