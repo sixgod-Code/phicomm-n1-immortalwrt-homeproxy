@@ -79,5 +79,13 @@ uci set firewall.@defaults[0].flow_offloading_hw='0'
 uci set firewall.@zone[0].masq='1'
 uci commit firewall
 
-echo "[7/7] Done! Please reboot cleanly to apply network changes safely on Amlogic eth0:"
+echo "[7/8] Tuning eth0 hardware ring buffer (1024) & RFS flow steering (4096)..."
+if [ -f /etc/rc.local ]; then
+  [ -f /etc/rc.local.bak ] || cp -a /etc/rc.local /etc/rc.local.bak
+  if ! grep -q "ethtool -G eth0 rx 1024 tx 1024" /etc/rc.local; then
+    sed -i '/^exit 0/i (sleep 5; ethtool -G eth0 rx 1024 tx 1024 2>/dev/null || true; echo 4096 > /sys/class/net/eth0/queues/rx-0/rps_flow_cnt 2>/dev/null || true) &' /etc/rc.local
+  fi
+fi
+
+echo "[8/8] Done! Please reboot cleanly to apply network changes safely on Amlogic eth0:"
 echo "      sync && (sleep 1; reboot) &"

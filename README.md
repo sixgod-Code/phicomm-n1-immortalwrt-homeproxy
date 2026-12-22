@@ -74,7 +74,8 @@ flowchart LR
 4. **单臂旁路由标准网络设置**：
    - LAN 口关闭 DHCP / RA / DHCPv6；
    - 禁用 IPv6（`/etc/sysctl.d/99-disable-ipv6.conf`）；
-   - 防火墙开启 LAN `masquerade`（IP 动态伪装），**关闭**软件/硬件 Flow Offloading（避免绕过 `nftables` 透明代理钩子）。
+   - 防火墙开启 LAN `masquerade`（IP 动态伪装），**关闭**软件/硬件 Flow Offloading（避免绕过 `nftables` 透明代理钩子）；
+   - **单网口多核网络调优（Ring Buffer + RPS/RFS）**：N1 的 `meson8b-dwmac` 只有 1 条硬件队列，单臂旁路由流量一进一出双倍吞吐，容易在高并发下触发 `mmc_rx_fifo_overflow`。将硬件队列扩到上限 `RX=1024 / TX=1024`，并配合 `balethirq.pl`（硬中断绑 `CPU3` + `rps_cpus=7` 分发给 `CPU0-2`）开启 RFS 流亲和（`rps_flow_cnt=4096`），可显著降低突发丢包并提升多核缓存命中率（写入 `/etc/rc.local` 延迟 5 秒执行以避开启动竞态）。
 5. **安装 HomeProxy + 主题**：
    ```sh
    apk update
