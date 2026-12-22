@@ -61,8 +61,9 @@ if [ -f "$GEN_UC" ]; then
   { print }
   ' /root/generate_client.uc.bak > "$GEN_UC"
   uci set homeproxy.config.china_dns_server='https://223.5.5.5/dns-query'
+  uci set homeproxy.config.dns_server='https://1.0.0.1/dns-query'
   uci commit homeproxy
-  echo "Applied zero-DNS-leak patch & switched china_dns_server to https://223.5.5.5/dns-query."
+  echo "Applied zero-DNS-leak patch & switched to optimal IP DoH (223.5.5.5 + 1.0.0.1)."
 fi
 
 rm -rf /tmp/luci-indexcache /tmp/luci-modulecache/*
