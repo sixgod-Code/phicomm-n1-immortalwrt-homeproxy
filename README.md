@@ -111,10 +111,16 @@ flowchart LR
 
 ### 坑 4：修改 LAN IP 后执行 `/etc/init.d/network restart` 失联
 - **原因**：Amlogic `meson8b-dwmac` 网卡驱动在热重启 `netifd/br-lan` 时偶发链路假死。
-- **修复**：改完 IP 并 `uci commit network` 后，直接执行冷重启：
+- **修复**：改完 IP 并 `uci commit network`（注意显式带上 `option netmask '255.255.255.0'` 防变成 `/32`）后，直接执行冷重启：
   ```sh
   sync && (sleep 1; reboot) &
   ```
+
+### 坑 5：HomeProxy `bypass_mainland_china` 模式下 DNS 泄露检测报「中国运营商 DNS 泄露」
+- **原因**：HomeProxy 在绕过大陆模式下会默认生成一条逻辑 DNS 规则（`!geosite-noncn && geoip-cn -> china-dns`）。当遇到冷门域名或 DNS 泄露检测站的随机子域（如 `*.edns.ip-api.com`）时，`sing-box` 必须先向国内明文 UDP `223.5.5.5` 预探测一遍以判断返回的 IP 是否在 `geoip-cn` 中，导致第一发查询直接暴露国内运营商 DNS。
+- **修复**（已集成进 [`scripts/fix-homeproxy-luci.sh`](scripts/fix-homeproxy-luci.sh)）：
+  1. 将 `china_dns_server` 改为加密 DoH：`https://223.5.5.5/dns-query`（IP 证书直连免引导查询，防运营商 UDP 53 劫持）；
+  2. 备份并移除 `/etc/homeproxy/scripts/generate_client.uc` 中该条 `geoip-cn` 预探测 DNS 规则——仅明确命中 `geosite-cn` 的国内域名走加密国内 DNS，其余全部直接走代理 `8.8.8.8`（流量转发层仍保留 `geoip-cn` 直连，国内访问速度无损，DNS 泄露检测 100% 通过）。
 
 ---
 

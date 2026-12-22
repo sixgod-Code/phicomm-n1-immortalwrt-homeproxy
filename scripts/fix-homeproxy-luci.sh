@@ -40,6 +40,31 @@ if [ "$(uci -q get homeproxy.config.routing_port)" = "all" ]; then
   echo "Removed invalid homeproxy.config.routing_port='all' (all ports is default)."
 fi
 
+# Fix China DNS leak on unknown domains in bypass_mainland_china mode (keep geosite-cn -> encrypted AliDNS DoH)
+GEN_UC="/etc/homeproxy/scripts/generate_client.uc"
+if [ -f "$GEN_UC" ]; then
+  [ -f /root/generate_client.uc.bak ] || cp -a "$GEN_UC" /root/generate_client.uc.bak
+  awk '
+  /^\t\tpush\(config\.dns\.rules, \{$/ { buf=$0 "\n"; capturing=1; next }
+  capturing {
+    buf=buf $0 "\n"
+    if (/^\t\t\}\);$/) {
+      if (buf ~ /geosite-noncn/ && buf ~ /geoip-cn/) {
+        print "\t\t/* Disabled geoip-cn DNS pre-probe to prevent China DNS leak */"
+      } else {
+        printf "%s", buf
+      }
+      capturing=0; buf=""
+    }
+    next
+  }
+  { print }
+  ' /root/generate_client.uc.bak > "$GEN_UC"
+  uci set homeproxy.config.china_dns_server='https://223.5.5.5/dns-query'
+  uci commit homeproxy
+  echo "Applied zero-DNS-leak patch & switched china_dns_server to https://223.5.5.5/dns-query."
+fi
+
 rm -rf /tmp/luci-indexcache /tmp/luci-modulecache/*
 /etc/init.d/rpcd restart
 /etc/init.d/dnsmasq restart
