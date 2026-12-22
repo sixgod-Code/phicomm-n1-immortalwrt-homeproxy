@@ -74,8 +74,11 @@ flowchart LR
 4. **单臂旁路由标准网络设置**：
    - LAN 口关闭 DHCP / RA / DHCPv6；
    - 禁用 IPv6（`/etc/sysctl.d/99-disable-ipv6.conf`）；
-   - 防火墙开启 LAN `masquerade`（IP 动态伪装），**关闭**软件/硬件 Flow Offloading（避免绕过 `nftables` 透明代理钩子）；
-   - **单网口多核网络调优（Ring Buffer + RPS/RFS）**：N1 的 `meson8b-dwmac` 只有 1 条硬件队列，单臂旁路由流量一进一出双倍吞吐，容易在高并发下触发 `mmc_rx_fifo_overflow`。将硬件队列扩到上限 `RX=1024 / TX=1024`，并配合 `balethirq.pl`（硬中断绑 `CPU3` + `rps_cpus=7` 分发给 `CPU0-2`）开启 RFS 流亲和（`rps_flow_cnt=4096`），可显著降低突发丢包并提升多核缓存命中率（写入 `/etc/rc.local` 延迟 5 秒执行以避开启动竞态）。
+   - 防火墙 **关闭** 软件/硬件 Flow Offloading（避免绕过 `nftables` 透明代理钩子）；
+   - **单臂 500M+ 满速转发关键（关闭 `lan.masq='0'` + 非对称回程放行）**：详见 [坑 6](#坑-6单臂旁路由国内直连被锁死在-140-mbps-且网卡狂报-fifo-溢出)。若主路由（如爱快 iKuai / OpenWrt / 华硕等）允许同网段回包直达客户端，强烈建议设 `lan.masq='0'`、`fullcone='0'`、`syn_flood='0'`、`lan.mtu_fix='0'`、`drop_invalid='0'`，并配合全接口 `send_redirects=0` 与 `nf_conntrack_tcp_be_liberal=1`；
+   - **单网口多核网络 + 高延迟代理内核调优（Ring Buffer + RFS + BBR/fq + 16MB 缓冲区 + 防手机上传卡死）**：
+     - N1 的 `meson8b-dwmac` 只有 1 条硬件队列且硬件无 TSO（`tx-tcp-segmentation: off [fixed]`），将硬件队列扩到上限 `RX=1024 / TX=1024`，并配合 `balethirq.pl`（硬中断绑 `CPU3` + `rps_cpus=7` 分发给 `CPU0-2`）开启 RFS 流亲和（`rps_flow_cnt=4096`，注意需在 `ethtool -G` 之后再写入，否则会被重置清零）；
+     - 写入 `/etc/sysctl.d/99-n1-network-tune.conf` 并加载 `sch_fq`：`default_qdisc=fq` + `bbr` + `16MB` socket 缓冲区 + `tcp_mtu_probing=1` + `tcp_ecn=0` + `tcp_slow_start_after_idle=0`。实测跨太平洋单节点下载最高提速 **+75%**（可达 **260+ Mbps**），并彻底消除 iOS/Android 手机在 PPPoE 后端上传跌至 `< 1 Mbps` 的黑洞故障。
 5. **安装 HomeProxy + 主题**：
    ```sh
    apk update
@@ -84,7 +87,7 @@ flowchart LR
 
 ---
 
-## 5. 2026 新版 ImmortalWrt 必避 4 大天坑（实测修复）
+## 5. 2026 新版 ImmortalWrt 必避 7 大天坑（实测修复）
 
 ### 坑 1：LuCI `客户端设置` 报 `TypeError: hosts.getIPHints is not a function`
 - **原因**：新版 LuCI SNAPSHOT（`26.349+`）的 `tools/firewall.js` 变更了签名，期望接收 `Hosts` 类实例而非纯对象，导致 `luci-app-homeproxy` 的 `client.js` 白屏报错。
@@ -119,8 +122,42 @@ flowchart LR
 ### 坑 5：HomeProxy `bypass_mainland_china` 模式下 DNS 泄露检测报「中国运营商 DNS 泄露」
 - **原因**：HomeProxy 在绕过大陆模式下会默认生成一条逻辑 DNS 规则（`!geosite-noncn && geoip-cn -> china-dns`）。当遇到冷门域名或 DNS 泄露检测站的随机子域（如 `*.edns.ip-api.com`）时，`sing-box` 必须先向国内明文 UDP `223.5.5.5` 预探测一遍以判断返回的 IP 是否在 `geoip-cn` 中，导致第一发查询直接暴露国内运营商 DNS。
 - **修复**（已集成进 [`scripts/fix-homeproxy-luci.sh`](scripts/fix-homeproxy-luci.sh)）：
-  1. 将 `china_dns_server` 改为加密 DoH：`https://223.5.5.5/dns-query`（IP 证书直连免引导查询，防运营商 UDP 53 劫持）；
-  2. 备份并移除 `/etc/homeproxy/scripts/generate_client.uc` 中该条 `geoip-cn` 预探测 DNS 规则——仅明确命中 `geosite-cn` 的国内域名走加密国内 DNS，其余全部直接走代理 `8.8.8.8`（流量转发层仍保留 `geoip-cn` 直连，国内访问速度无损，DNS 泄露检测 100% 通过）。
+  1. 将 `china_dns_server` 改为加密 IP-DoH：`https://223.5.5.5/dns-query`（IP 证书直连免引导查询，国内实测仅 `5.8ms`），海外 DNS 推荐 `https://1.0.0.1/dns-query`（无 ECS 泄露）；
+  2. 备份并移除 `/etc/homeproxy/scripts/generate_client.uc` 中该条 `geoip-cn` 预探测 DNS 规则——仅明确命中 `geosite-cn` 的国内域名走加密国内 DNS，其余全部直接走海外加密 DoH（流量转发层仍保留 `geoip-cn` 直连，国内访问速度无损，DNS 泄露检测 100% 通过）。
+
+### 坑 6：单臂旁路由国内直连被锁死在 ~140 Mbps 且网卡狂报 FIFO 溢出
+- **现象**：主路由直连可跑满 500M+ 宽带，设备网关切到 N1 后，**哪怕彻底关掉 HomeProxy**，国内直连测速也被锁死在 `~140 Mbps`；查 `ethtool -S eth0 | grep overflow` 可见 `mmc_rx_fifo_overflow` 单次测速狂飙 `+50,000` 以上。
+- **根因**：N1 单臂只有 1 个千兆口（`meson8b-dwmac`，且 `tx-tcp-segmentation: off [fixed]`）。开启 `lan.masq='1'` 后，500M 国内下载流量被迫 **“主路由 → N1 RX(500M) → SNAT → N1 TX(500M) → 终端”** 双向穿心 N1 两次，直接把单网口 RX FIFO 灌爆并引发 TCP 拥塞降速。
+- **修复**（已集成进 [`scripts/n1-harden.sh`](scripts/n1-harden.sh)，适用于爱快 iKuai 等支持同网段非对称回程的主路由）：
+  ```sh
+  uci set firewall.@zone[0].masq='0'
+  uci set firewall.@zone[0].mtu_fix='0'
+  uci set firewall.@defaults[0].fullcone='0'
+  uci set firewall.@defaults[0].syn_flood='0'
+  uci set firewall.@defaults[0].drop_invalid='0'
+  uci commit firewall && /etc/init.d/firewall restart
+  ```
+  配合 `send_redirects=0`（全接口含 `eth0`/`br-lan`）与 `nf_conntrack_tcp_be_liberal=1` 后，国内下载回程直接 **主路由 → 终端** 绕过 N1：`mmc_rx_fifo_overflow` 增量从 `+52,350` 降至 **`0`**，国内直连瞬间恢复 **500M+ 满速**，海外透明代理（`Redirect/TProxy` 均在 N1 本机终结）不受任何影响。
+  > **提示**：若少数严格状态检测型主路由拒绝非对称回包导致无法上网，将 `firewall.@zone[0].masq` 改回 `'1'` 即可秒回滚。
+
+### 坑 7：国内 500M 正常，但 iOS / Android 手机端海外测速上传跌至 `0.6 Mbps`
+- **现象**：同网关下电脑端上传跑满 50M，但手机端 Speedtest 下载正常、上传掉到 `< 1 Mbps`；或高延迟美西节点单线程下载只有 10 Mbps。
+- **根因**：
+  1. N1 默认 `tcp_ecn=2`（被动接受 ECN）且 `tcp_mtu_probing=0`，而 iOS/部分手机默认主动发起 TCP ECN 并带 `DF=1` 1500B 大包，在 PPPoE（MTU 1492/1480）及跨海骨干网中间设备上极易触发 ECN 丢包/PMTU 黑洞导致上传窗口锁死；
+  2. N1 虽开了 `bbr`，但默认队列仍是 `pfifo_fast` 且 `rmem_max/wmem_max` 仅 `208 KB`，高 RTT（250ms）链路 BDP 严重不足。
+- **修复**（写入 `/etc/sysctl.d/99-n1-network-tune.conf` + `/etc/modules.d/99-sch-fq`）：
+  ```ini
+  net.core.default_qdisc = fq
+  net.ipv4.tcp_congestion_control = bbr
+  net.core.rmem_max = 16777216
+  net.core.wmem_max = 16777216
+  net.ipv4.tcp_rmem = 4096 262144 16777216
+  net.ipv4.tcp_wmem = 4096 262144 16777216
+  net.ipv4.tcp_mtu_probing = 1
+  net.ipv4.tcp_ecn = 0
+  net.ipv4.tcp_slow_start_after_idle = 0
+  ```
+  实测手机端上传立即恢复 **50M 满速**，跨海单节点下载提升 **+75%**，N1 上 **AnyTLS 协议实测最高跑到 `263.8 Mbps ↓ / 48.4 Mbps ↑`**（且务必保持 **`Redirect+TProxy`**，切勿在 N1 上开 `TUN`——实测 `TUN` 模式会让 A53 吞吐直接腰斩：`180M → 90M`）。
 
 ---
 
