@@ -87,7 +87,7 @@ flowchart LR
 
 ---
 
-## 5. 2026 新版 ImmortalWrt 必避 7 大天坑（实测修复）
+## 5. 2026 新版 ImmortalWrt 必避 9 大天坑（实测修复）
 
 ### 坑 1：LuCI `客户端设置` 报 `TypeError: hosts.getIPHints is not a function`
 - **原因**：新版 LuCI SNAPSHOT（`26.349+`）的 `tools/firewall.js` 变更了签名，期望接收 `Hosts` 类实例而非纯对象，导致 `luci-app-homeproxy` 的 `client.js` 白屏报错。
@@ -158,6 +158,17 @@ flowchart LR
   net.ipv4.tcp_slow_start_after_idle = 0
   ```
   实测手机端上传立即恢复 **50M 满速**，跨海单节点下载提升 **+75%**，N1 上 **AnyTLS 协议实测最高跑到 `263.8 Mbps ↓ / 48.4 Mbps ↑`**（且务必保持 **`Redirect+TProxy`**，切勿在 N1 上开 `TUN`——实测 `TUN` 模式会让 A53 吞吐直接腰斩：`180M → 90M`）。
+
+### 坑 8：`/etc/init.d/dnsmasq` 默认仅劫持 UDP 53 且优先级晚于 `fw4`，导致 TCP 53 污染与 AAAA 泄露
+- **根因**：系统默认规则仅写 `priority -95` + `udp dport 53 redirect to :53`。客户端发 **TCP 53** 到 `114.114.114.114` 会穿透到国内明文 DNS 拿回 GFW 污染 IP 并绕过 `filter-AAAA` 泄露假 IPv6；发 TCP 53 到 `8.8.8.8` 则在 `priority -100` 被 `fw4` 抢先劫走绕过分流。
+- **修复**：备份 `/etc/init.d/dnsmasq`，将优先级改为 **`-105`（`dstnat - 5`）** 且同时劫持 **`meta l4proto { tcp, udp } th dport 53`**；同步将 `min_cache_ttl` / `use_stale_cache` 从 `3600` 调降至 `300`（防 DDNS/CDN 切 IP 后硬缓存 1 小时）。
+
+### 坑 9：HomeProxy `mixed:5330` 无国内直连分流 + 节点域名 `SERVFAIL` + 双引擎定时更新撞车
+- **根因**：
+  1. `bypass_mainland_china` 模式下 `/etc/homeproxy/scripts/generate_client.uc` 未在 `route.rules` 中写 `ip_is_private` / `geosite-cn`+`geoip-cn` → `direct-out`，导致显式连 `5330` 访问国内全绕美（撞 VPS 防回国直接超时）；
+  2. 固定 IP 的 VPS 节点若填小众海外域名，偶发上游国内 DoH `SERVFAIL` 会导致代理短时断联；
+  3. OpenClash 启用时若开启 `bypass_gateway_compatible='1'`，会重新引入单臂 `masquerade` 导致国内单流带宽折半（实测 `223–257 Mbps` 跌至 `46–117 Mbps`）；且 HomeProxy 每周更新 `china_ip4` 若盲目 `firewall reload` 会冲掉运行中的 OpenClash 防火墙规则。
+- **完整根治方案与双引擎终极配置蓝图**：详见姊妹仓库 **[homeproxy-vs-openclash-playbook · ULTIMATE-DUAL-ENGINE-SOP.md](https://github.com/sixgod-Code/homeproxy-vs-openclash-playbook/blob/main/docs/ULTIMATE-DUAL-ENGINE-SOP.md)**（含完整脱敏模板、双引擎 `sniffer` 保真钩子、守卫版定时更新脚本与双 N1 1:1 同步脚本）。
 
 ---
 
